@@ -75,9 +75,13 @@ For each delegation level the result shows:
 | ------ | ------- |
 | ✅ `ok` | DS record found in the parent zone |
 | ❌ `missing` | No DS record found — the chain is broken at this level |
-| ⚠️ `error` | A DNS query failed (nameserver unreachable, timeout, etc.) |
+| ⚠️ `error` | Every nameserver for this level failed to answer (unreachable, timeout, refused) |
 
 A green banner confirms a valid chain. A red banner identifies the exact level where the chain is broken, along with the reason.
+
+### Network requirements
+
+The check sends DNS queries from the GoPowerDNS-Admin server, not from your browser. The server needs outbound UDP port 53 to the root, TLD and parent nameservers. Each query tries every nameserver of a zone before it reports an error. Root servers and glue addresses are queried over IPv4.
 
 ### Common failure: DS not published at registrar
 

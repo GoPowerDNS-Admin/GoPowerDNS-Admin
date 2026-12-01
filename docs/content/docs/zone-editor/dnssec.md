@@ -81,7 +81,7 @@ A green banner confirms a valid chain. A red banner identifies the exact level w
 
 ### Network requirements
 
-The check sends DNS queries from the GoPowerDNS-Admin server, not from your browser. The server needs outbound UDP port 53 to the root, TLD and parent nameservers. Each query tries every nameserver of a zone before it reports an error. Root servers and glue addresses are queried over IPv4.
+The check sends DNS queries from the GoPowerDNS-Admin server, not from your browser. The server needs outbound UDP port 53 to the root, TLD and parent nameservers. Each query tries every nameserver of a zone before it reports an error. IPv4 addresses are tried first. IPv6 addresses are only tried after those fail.
 
 ### Common failure: DS not published at registrar
 

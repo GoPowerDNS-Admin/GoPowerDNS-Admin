@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -102,9 +103,29 @@ func (s *Service) CheckChain(c fiber.Ctx) error {
 	return c.JSON(fiber.Map{"success": true, "chain": result})
 }
 
+// chainWalker holds the state of one chain walk. It remembers which servers
+// failed, so later queries try them last instead of waiting on them again.
+type chainWalker struct {
+	ex            exchanger
+	lookupHost    func(ctx context.Context, host string) ([]string, error)
+	lookupTimeout time.Duration
+	failed        map[string]bool
+}
+
+func newChainWalker(ex exchanger) *chainWalker {
+	return &chainWalker{
+		ex:            ex,
+		lookupHost:    net.DefaultResolver.LookupHost,
+		lookupTimeout: chainTimeout,
+		failed:        map[string]bool{},
+	}
+}
+
 // walkChain walks from the root down to zoneName, verifying that each
 // delegation has a DS record published at the parent.
 func walkChain(ctx context.Context, zoneName string, ex exchanger) ChainResult {
+	w := newChainWalker(ex)
+
 	// Build the list of zones to verify from root down.
 	// e.g. "dev.eqipe.cloud." → [".", "cloud.", "eqipe.cloud.", "dev.eqipe.cloud."]
 	labels := dns.SplitDomainName(strings.TrimSuffix(zoneName, "."))
@@ -127,7 +148,7 @@ func walkChain(ctx context.Context, zoneName string, ex exchanger) ChainResult {
 		child := zones[i]
 		parent := zones[i-1]
 
-		link, nextServers := checkDelegation(ctx, child, parent, servers, ex)
+		link, nextServers := w.checkDelegation(ctx, child, parent, servers)
 		links = append(links, link)
 
 		if link.Status != linkStatusOK {
@@ -150,10 +171,12 @@ func walkChain(ctx context.Context, zoneName string, ex exchanger) ChainResult {
 // querying through servers (nameservers that know about the parent zone).
 // Returns the ChainLink result and the authoritative nameservers of the child
 // zone (to use for the next level).
-func checkDelegation(ctx context.Context, child, parent string, servers []string, ex exchanger) (ChainLink, []string) {
+func (w *chainWalker) checkDelegation(
+	ctx context.Context, child, parent string, servers []string,
+) (ChainLink, []string) {
 	link := ChainLink{Zone: child}
 
-	parentNS, err := findAuthNS(ctx, parent, servers, ex)
+	parentNS, err := w.findAuthNS(ctx, parent, servers)
 	if err != nil {
 		link.Status = linkStatusError
 		link.Detail = fmt.Sprintf("could not find authoritative NS for %s: %v", parent, err)
@@ -161,7 +184,7 @@ func checkDelegation(ctx context.Context, child, parent string, servers []string
 		return link, nil
 	}
 
-	ds, answeredBy, err := queryDS(ctx, child, parentNS, ex)
+	ds, answeredBy, err := w.queryDS(ctx, child, parentNS)
 	if err != nil {
 		link.Status = linkStatusError
 		link.Detail = fmt.Sprintf("DS query for %s at parent %s failed: %v", child, parent, err)
@@ -187,19 +210,20 @@ func checkDelegation(ctx context.Context, child, parent string, servers []string
 
 	// Best-effort: if the child NS cannot be resolved, the caller reuses the
 	// current servers for the next level.
-	childNS, _ := findAuthNS(ctx, child, parentNS, ex) //nolint:errcheck // non-fatal; caller falls back to parent servers
+	childNS, _ := w.findAuthNS(ctx, child, parentNS) //nolint:errcheck // non-fatal; caller falls back to parent servers
 
 	return link, childNS
 }
 
 // findAuthNS asks servers for the NS records of zone and returns the
-// addresses (IP:port) of every nameserver it can resolve.
-func findAuthNS(ctx context.Context, zone string, servers []string, ex exchanger) ([]string, error) {
+// addresses (IP:port) of every nameserver it can resolve. IPv4 addresses
+// come first, so IPv6 is only tried once every IPv4 address has failed.
+func (w *chainWalker) findAuthNS(ctx context.Context, zone string, servers []string) ([]string, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(zone), dns.TypeNS)
 	m.RecursionDesired = false
 
-	r, _, err := exchangeAny(ctx, m, servers, ex)
+	r, _, err := w.exchangeAny(ctx, m, servers)
 	if err != nil {
 		return nil, err
 	}
@@ -219,34 +243,31 @@ func findAuthNS(ctx context.Context, zone string, servers []string, ex exchanger
 	glue := map[string][]string{}
 
 	for _, rr := range r.Extra {
-		if a, ok := rr.(*dns.A); ok {
-			name := strings.ToLower(a.Hdr.Name)
-			glue[name] = append(glue[name], a.A.String())
+		switch g := rr.(type) {
+		case *dns.A:
+			name := strings.ToLower(g.Hdr.Name)
+			glue[name] = append(glue[name], g.A.String())
+		case *dns.AAAA:
+			name := strings.ToLower(g.Hdr.Name)
+			glue[name] = append(glue[name], g.AAAA.String())
 		}
 	}
 
-	var addrs []string
+	var ips []string
 
-	seen := map[string]bool{}
+	var unglued []string
 
 	for _, ns := range nsNames {
-		ips, ok := glue[strings.ToLower(ns)]
-		if !ok {
-			ips, err = net.DefaultResolver.LookupHost(ctx, ns)
-			if err != nil {
-				continue
-			}
-		}
-
-		for _, ip := range ips {
-			addr := net.JoinHostPort(ip, "53")
-			if !seen[addr] {
-				seen[addr] = true
-				addrs = append(addrs, addr)
-			}
+		if g, ok := glue[strings.ToLower(ns)]; ok {
+			ips = append(ips, g...)
+		} else {
+			unglued = append(unglued, ns)
 		}
 	}
 
+	ips = append(ips, w.lookupAll(ctx, unglued)...)
+
+	addrs := nameserverAddrs(ips)
 	if len(addrs) == 0 {
 		return nil, fmt.Errorf("could not resolve IP for any NS of %s", zone)
 	}
@@ -254,15 +275,73 @@ func findAuthNS(ctx context.Context, zone string, servers []string, ex exchanger
 	return addrs, nil
 }
 
+// lookupAll resolves nameserver names that came without glue. The lookups
+// run in parallel and share one time budget, so a slow lookup cannot use
+// up the time left for the chain walk.
+func (w *chainWalker) lookupAll(ctx context.Context, names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, w.lookupTimeout)
+	defer cancel()
+
+	results := make([][]string, len(names))
+
+	var wg sync.WaitGroup
+
+	for i, name := range names {
+		wg.Go(func() {
+			if ips, err := w.lookupHost(ctx, name); err == nil {
+				results[i] = ips
+			}
+		})
+	}
+
+	wg.Wait()
+
+	var ips []string
+
+	for _, r := range results {
+		ips = append(ips, r...)
+	}
+
+	return ips
+}
+
+// nameserverAddrs turns IPs into unique IP:53 addresses, IPv4 first.
+func nameserverAddrs(ips []string) []string {
+	var v4, v6 []string
+
+	seen := map[string]bool{}
+
+	for _, ip := range ips {
+		addr := net.JoinHostPort(ip, "53")
+		if seen[addr] {
+			continue
+		}
+
+		seen[addr] = true
+
+		if net.ParseIP(ip).To4() != nil {
+			v4 = append(v4, addr)
+		} else {
+			v6 = append(v6, addr)
+		}
+	}
+
+	return append(v4, v6...)
+}
+
 // queryDS asks servers for the DS records of zone. It returns the records
 // and the address of the server that answered.
-func queryDS(ctx context.Context, zone string, servers []string, ex exchanger) ([]*dns.DS, string, error) {
+func (w *chainWalker) queryDS(ctx context.Context, zone string, servers []string) ([]*dns.DS, string, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(zone), dns.TypeDS)
 	m.RecursionDesired = false
 	m.SetEdns0(edns0BufSize, true)
 
-	r, server, err := exchangeAny(ctx, m, servers, ex)
+	r, server, err := w.exchangeAny(ctx, m, servers)
 	if err != nil {
 		return nil, "", err
 	}
@@ -281,14 +360,15 @@ func queryDS(ctx context.Context, zone string, servers []string, ex exchanger) (
 // exchangeAny sends m to each server in turn and returns the first good
 // reply together with the server that sent it. A single unreachable or
 // failing server must not break the chain check while its siblings work.
-func exchangeAny(ctx context.Context, m *dns.Msg, servers []string, ex exchanger) (*dns.Msg, string, error) {
+// Servers that failed earlier in the walk are tried last.
+func (w *chainWalker) exchangeAny(ctx context.Context, m *dns.Msg, servers []string) (*dns.Msg, string, error) {
 	if len(servers) == 0 {
 		return nil, "", errors.New("no servers to query")
 	}
 
 	var lastErr error
 
-	for _, server := range servers {
+	for _, server := range w.failedLast(servers) {
 		if err := ctx.Err(); err != nil {
 			if lastErr == nil {
 				lastErr = err
@@ -297,11 +377,14 @@ func exchangeAny(ctx context.Context, m *dns.Msg, servers []string, ex exchanger
 			break
 		}
 
-		r, err := exchangeWithContext(ctx, m, server, ex)
+		r, err := exchangeWithContext(ctx, m, server, w.ex)
 		if err == nil {
+			delete(w.failed, server)
+
 			return r, server, nil
 		}
 
+		w.failed[server] = true
 		lastErr = fmt.Errorf("%s: %w", server, err)
 	}
 
@@ -310,6 +393,22 @@ func exchangeAny(ctx context.Context, m *dns.Msg, servers []string, ex exchanger
 	}
 
 	return nil, "", fmt.Errorf("no answer from %d servers, last error: %w", len(servers), lastErr)
+}
+
+func (w *chainWalker) failedLast(servers []string) []string {
+	ordered := make([]string, 0, len(servers))
+
+	var failed []string
+
+	for _, s := range servers {
+		if w.failed[s] {
+			failed = append(failed, s)
+		} else {
+			ordered = append(ordered, s)
+		}
+	}
+
+	return append(ordered, failed...)
 }
 
 // exchangeWithContext performs a DNS exchange with a per-call deadline derived

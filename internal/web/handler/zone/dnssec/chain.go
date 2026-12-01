@@ -2,6 +2,7 @@ package dnssec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -13,11 +14,31 @@ import (
 )
 
 const (
-	rootResolver    = "198.41.0.4:53" // a.root-servers.net
-	chainTimeout    = 5 * time.Second
+	chainTimeout     = 2 * time.Second
 	chainHTTPTimeout = 60 * time.Second
-	edns0BufSize    = 4096
+	edns0BufSize     = 4096
 )
+
+// rootServers lists the IPv4 addresses of a.root-servers.net through
+// m.root-servers.net. The chain walk tries them in order until one answers.
+// They are only used to start the walk. The first query fetches the current
+// root server addresses, and every later root query uses those.
+// Source: https://www.internic.net/domain/named.root.
+var rootServers = []string{
+	"198.41.0.4:53",
+	"170.247.170.2:53",
+	"192.33.4.12:53",
+	"199.7.91.13:53",
+	"192.203.230.10:53",
+	"192.5.5.241:53",
+	"192.112.36.4:53",
+	"198.97.190.53:53",
+	"192.36.148.17:53",
+	"192.58.128.30:53",
+	"193.0.14.129:53",
+	"199.7.83.42:53",
+	"202.12.27.33:53",
+}
 
 // exchanger is the interface used to send a DNS message and receive a reply.
 // The production implementation uses dns.Client; tests inject a fake.
@@ -100,13 +121,13 @@ func walkChain(ctx context.Context, zoneName string, ex exchanger) ChainResult {
 	// Walk each delegation level: check that the child zone has a DS record
 	// in the parent, starting from the root.
 	// The root itself is the trust anchor — we skip the DS check for ".".
-	resolver := rootResolver
+	servers := rootServers
 
 	for i := 1; i < len(zones); i++ {
 		child := zones[i]
 		parent := zones[i-1]
 
-		link, nextResolver := checkDelegation(ctx, child, parent, resolver, ex)
+		link, nextServers := checkDelegation(ctx, child, parent, servers, ex)
 		links = append(links, link)
 
 		if link.Status != linkStatusOK {
@@ -117,10 +138,8 @@ func walkChain(ctx context.Context, zoneName string, ex exchanger) ChainResult {
 			}
 		}
 
-		// Advance the resolver to the child zone's authoritative nameserver
-		// for the next iteration.
-		if nextResolver != "" {
-			resolver = nextResolver
+		if len(nextServers) > 0 {
+			servers = nextServers
 		}
 	}
 
@@ -128,39 +147,36 @@ func walkChain(ctx context.Context, zoneName string, ex exchanger) ChainResult {
 }
 
 // checkDelegation verifies that a DS record for child exists at the parent,
-// querying through the given resolver (an authoritative NS for the parent).
-// Returns the ChainLink result and the IP of an authoritative NS for the child
-// zone (to use as resolver for the next level).
-func checkDelegation(ctx context.Context, child, parent, resolver string, ex exchanger) (ChainLink, string) {
+// querying through servers (nameservers that know about the parent zone).
+// Returns the ChainLink result and the authoritative nameservers of the child
+// zone (to use for the next level).
+func checkDelegation(ctx context.Context, child, parent string, servers []string, ex exchanger) (ChainLink, []string) {
 	link := ChainLink{Zone: child}
 
-	// Step 1: find an authoritative NS for the parent zone.
-	authNS, err := findAuthNS(ctx, parent, resolver, ex)
+	parentNS, err := findAuthNS(ctx, parent, servers, ex)
 	if err != nil {
 		link.Status = linkStatusError
 		link.Detail = fmt.Sprintf("could not find authoritative NS for %s: %v", parent, err)
 
-		return link, ""
+		return link, nil
 	}
 
-	// Step 2: query that NS directly for the child DS record.
-	ds, err := queryDS(ctx, child, authNS, ex)
+	ds, answeredBy, err := queryDS(ctx, child, parentNS, ex)
 	if err != nil {
 		link.Status = linkStatusError
-		link.Detail = fmt.Sprintf("DS query to %s for %s failed: %v", authNS, child, err)
+		link.Detail = fmt.Sprintf("DS query for %s at parent %s failed: %v", child, parent, err)
 
-		return link, ""
+		return link, nil
 	}
 
 	if len(ds) == 0 {
 		link.Status = linkStatusMissing
-		link.Detail = fmt.Sprintf("no DS record for %s found at parent %s (queried %s)", child, parent, authNS)
+		link.Detail = fmt.Sprintf("no DS record for %s found at parent %s (queried %s)", child, parent, answeredBy)
 
-		return link, ""
+		return link, nil
 	}
 
-	// Format DS records for display.
-	var dsStrings []string
+	dsStrings := make([]string, 0, len(ds))
 
 	for _, r := range ds {
 		dsStrings = append(dsStrings, r.String())
@@ -169,28 +185,25 @@ func checkDelegation(ctx context.Context, child, parent, resolver string, ex exc
 	link.Status = linkStatusOK
 	link.Detail = strings.Join(dsStrings, " | ")
 
-	// Step 3: find an authoritative NS for the child zone to use next.
-	// Ignore the error — if we cannot resolve the child NS we simply reuse
-	// the current resolver for the next level rather than failing the chain.
-	// Best-effort: if child NS cannot be resolved, reuse the current resolver.
-	childNS, _ := findAuthNS(ctx, child, authNS, ex) //nolint:errcheck // non-fatal; caller falls back to parent resolver
+	// Best-effort: if the child NS cannot be resolved, the caller reuses the
+	// current servers for the next level.
+	childNS, _ := findAuthNS(ctx, child, parentNS, ex) //nolint:errcheck // non-fatal; caller falls back to parent servers
 
 	return link, childNS
 }
 
-// findAuthNS resolves a nameserver IP for zone by querying resolver.
-// It follows NS → A to get a usable IP:port.
-func findAuthNS(ctx context.Context, zone, resolver string, ex exchanger) (string, error) {
+// findAuthNS asks servers for the NS records of zone and returns the
+// addresses (IP:port) of every nameserver it can resolve.
+func findAuthNS(ctx context.Context, zone string, servers []string, ex exchanger) ([]string, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(zone), dns.TypeNS)
 	m.RecursionDesired = false
 
-	r, err := exchangeWithContext(ctx, m, resolver, ex)
+	r, _, err := exchangeAny(ctx, m, servers, ex)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	// Look for NS records in the answer or authority section.
 	var nsNames []string
 
 	for _, rr := range append(r.Answer, r.Ns...) {
@@ -199,44 +212,59 @@ func findAuthNS(ctx context.Context, zone, resolver string, ex exchanger) (strin
 		}
 	}
 
-	// Also check glue records in the additional section.
-	glue := map[string]string{}
+	if len(nsNames) == 0 {
+		return nil, fmt.Errorf("no NS records found for %s", zone)
+	}
+
+	glue := map[string][]string{}
 
 	for _, rr := range r.Extra {
 		if a, ok := rr.(*dns.A); ok {
-			glue[strings.ToLower(a.Hdr.Name)] = a.A.String()
+			name := strings.ToLower(a.Hdr.Name)
+			glue[name] = append(glue[name], a.A.String())
 		}
 	}
+
+	var addrs []string
+
+	seen := map[string]bool{}
 
 	for _, ns := range nsNames {
-		if ip, ok := glue[strings.ToLower(ns)]; ok {
-			return net.JoinHostPort(ip, "53"), nil
+		ips, ok := glue[strings.ToLower(ns)]
+		if !ok {
+			ips, err = net.DefaultResolver.LookupHost(ctx, ns)
+			if err != nil {
+				continue
+			}
 		}
 
-		// No glue — resolve the NS host separately via the system resolver.
-		ips, err := net.DefaultResolver.LookupHost(ctx, ns)
-		if err == nil && len(ips) > 0 {
-			return net.JoinHostPort(ips[0], "53"), nil
+		for _, ip := range ips {
+			addr := net.JoinHostPort(ip, "53")
+			if !seen[addr] {
+				seen[addr] = true
+				addrs = append(addrs, addr)
+			}
 		}
 	}
 
-	if len(nsNames) == 0 {
-		return "", fmt.Errorf("no NS records found for %s", zone)
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("could not resolve IP for any NS of %s", zone)
 	}
 
-	return "", fmt.Errorf("could not resolve IP for any NS of %s", zone)
+	return addrs, nil
 }
 
-// queryDS queries the given nameserver for the DS records of zone.
-func queryDS(ctx context.Context, zone, ns string, ex exchanger) ([]*dns.DS, error) {
+// queryDS asks servers for the DS records of zone. It returns the records
+// and the address of the server that answered.
+func queryDS(ctx context.Context, zone string, servers []string, ex exchanger) ([]*dns.DS, string, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(zone), dns.TypeDS)
 	m.RecursionDesired = false
 	m.SetEdns0(edns0BufSize, true)
 
-	r, err := exchangeWithContext(ctx, m, ns, ex)
+	r, server, err := exchangeAny(ctx, m, servers, ex)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	var records []*dns.DS
@@ -247,7 +275,41 @@ func queryDS(ctx context.Context, zone, ns string, ex exchanger) ([]*dns.DS, err
 		}
 	}
 
-	return records, nil
+	return records, server, nil
+}
+
+// exchangeAny sends m to each server in turn and returns the first good
+// reply together with the server that sent it. A single unreachable or
+// failing server must not break the chain check while its siblings work.
+func exchangeAny(ctx context.Context, m *dns.Msg, servers []string, ex exchanger) (*dns.Msg, string, error) {
+	if len(servers) == 0 {
+		return nil, "", errors.New("no servers to query")
+	}
+
+	var lastErr error
+
+	for _, server := range servers {
+		if err := ctx.Err(); err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+
+			break
+		}
+
+		r, err := exchangeWithContext(ctx, m, server, ex)
+		if err == nil {
+			return r, server, nil
+		}
+
+		lastErr = fmt.Errorf("%s: %w", server, err)
+	}
+
+	if len(servers) == 1 {
+		return nil, "", lastErr
+	}
+
+	return nil, "", fmt.Errorf("no answer from %d servers, last error: %w", len(servers), lastErr)
 }
 
 // exchangeWithContext performs a DNS exchange with a per-call deadline derived

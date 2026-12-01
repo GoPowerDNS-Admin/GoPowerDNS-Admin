@@ -17,6 +17,7 @@ import (
 type fakeExchanger struct {
 	responses map[string]*dns.Msg
 	err       map[string]error
+	calls     []string
 }
 
 func (f *fakeExchanger) key(server, qname string, qtype uint16) string {
@@ -33,6 +34,7 @@ func (f *fakeExchanger) Exchange(m *dns.Msg, server string) (*dns.Msg, time.Dura
 	}
 
 	k := f.key(server, qname, qtype)
+	f.calls = append(f.calls, k)
 
 	if err, ok := f.err[k]; ok {
 		return nil, 0, err
@@ -417,14 +419,14 @@ func TestFindAuthNS_UsesGlue(t *testing.T) {
 
 	ctx := context.Background()
 
-	got, err := findAuthNS(ctx, "example.com.", resolver, f)
+	got, err := newChainWalker(f).findAuthNS(ctx, "example.com.", []string{resolver})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
 	want := "192.0.2.50:53"
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("got %v, want [%s]", got, want)
 	}
 }
 
@@ -440,7 +442,7 @@ func TestFindAuthNS_NoNSRecords(t *testing.T) {
 
 	ctx := context.Background()
 
-	_, err := findAuthNS(ctx, "example.com.", resolver, f)
+	_, err := newChainWalker(f).findAuthNS(ctx, "example.com.", []string{resolver})
 	if err == nil {
 		t.Fatal("expected error when no NS records returned")
 	}
@@ -462,9 +464,308 @@ func TestFindAuthNS_ExchangeError(t *testing.T) {
 
 	ctx := context.Background()
 
-	_, err := findAuthNS(ctx, "example.com.", resolver, f)
+	_, err := newChainWalker(f).findAuthNS(ctx, "example.com.", []string{resolver})
 	if err == nil {
 		t.Fatal("expected error on exchange failure")
+	}
+}
+
+func TestFindAuthNS_ReturnsAllNameservers(t *testing.T) {
+	resolver := "192.0.2.100:53"
+
+	resp := nsMsg("example.com.", "ns1.example.com.", "192.0.2.50")
+	resp.Answer = append(resp.Answer, &dns.NS{
+		Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 86400},
+		Ns:  "ns2.example.com.",
+	})
+	resp.Extra = append(resp.Extra,
+		&dns.A{
+			Hdr: dns.RR_Header{Name: "ns2.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 86400},
+			A:   net.ParseIP("192.0.2.51"),
+		},
+		&dns.A{
+			Hdr: dns.RR_Header{Name: "ns2.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 86400},
+			A:   net.ParseIP("192.0.2.52"),
+		},
+	)
+
+	f := &fakeExchanger{
+		responses: map[string]*dns.Msg{
+			f2key(resolver, "example.com.", dns.TypeNS): resp,
+		},
+		err: map[string]error{},
+	}
+
+	got, err := newChainWalker(f).findAuthNS(context.Background(), "example.com.", []string{resolver})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []string{"192.0.2.50:53", "192.0.2.51:53", "192.0.2.52:53"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestFindAuthNS_FallsBackToNextServer(t *testing.T) {
+	down := "192.0.2.100:53"
+	up := "192.0.2.101:53"
+
+	f := &fakeExchanger{
+		responses: map[string]*dns.Msg{
+			f2key(up, "example.com.", dns.TypeNS): nsMsg("example.com.", "ns1.example.com.", "192.0.2.50"),
+		},
+		err: map[string]error{
+			f2key(down, "example.com.", dns.TypeNS): errors.New("i/o timeout"),
+		},
+	}
+
+	got, err := newChainWalker(f).findAuthNS(context.Background(), "example.com.", []string{down, up})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(got) != 1 || got[0] != "192.0.2.50:53" {
+		t.Errorf("got %v, want [192.0.2.50:53]", got)
+	}
+}
+
+// --- Tests for fallback across sibling servers ------------------------------
+
+func TestWalkChain_FallsBackToNextRootServer(t *testing.T) {
+	f := newCompleteChainFake()
+	firstRoot := rootServers[0]
+	secondRoot := rootServers[1]
+
+	f.err[f.key(firstRoot, ".", dns.TypeNS)] = errors.New("i/o timeout")
+	f.responses[f.key(secondRoot, ".", dns.TypeNS)] = rootNSMsg()
+
+	result := walkChain(context.Background(), "example.tld.", f)
+
+	if !result.Valid {
+		t.Fatalf("expected valid chain after root fallback, got reason: %s", result.Reason)
+	}
+}
+
+func TestWalkChain_FallsBackToSiblingTLDServer(t *testing.T) {
+	rootNS := "198.41.0.4:53"
+	tldNS1 := "192.0.2.1:53"
+	tldNS2 := "192.0.2.11:53"
+
+	tldDelegation := nsMsg("tld.", "ns1.tld.", "192.0.2.1")
+	tldDelegation.Answer = append(tldDelegation.Answer, &dns.NS{
+		Hdr: dns.RR_Header{Name: "tld.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 86400},
+		Ns:  "ns2.tld.",
+	})
+	tldDelegation.Extra = append(tldDelegation.Extra, &dns.A{
+		Hdr: dns.RR_Header{Name: "ns2.tld.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 86400},
+		A:   net.ParseIP("192.0.2.11"),
+	})
+
+	f := &fakeExchanger{
+		responses: map[string]*dns.Msg{
+			f2key(rootNS, ".", dns.TypeNS):            rootNSMsg(),
+			f2key(rootNS, "tld.", dns.TypeDS):         dsMsg("tld.", 9999, "aabbcc"),
+			f2key(rootNS, "tld.", dns.TypeNS):         tldDelegation,
+			f2key(tldNS2, "tld.", dns.TypeNS):         tldDelegation,
+			f2key(tldNS2, "example.tld.", dns.TypeDS): dsMsg("example.tld.", 12345, "deadbeef"),
+			f2key(tldNS2, "example.tld.", dns.TypeNS): nsMsg("example.tld.", "ns1.example.tld.", "192.0.2.2"),
+		},
+		err: map[string]error{
+			f2key(tldNS1, "tld.", dns.TypeNS):         errors.New("i/o timeout"),
+			f2key(tldNS1, "example.tld.", dns.TypeDS): errors.New("i/o timeout"),
+			f2key(tldNS1, "example.tld.", dns.TypeNS): errors.New("i/o timeout"),
+		},
+	}
+
+	result := walkChain(context.Background(), "example.tld.", f)
+
+	if !result.Valid {
+		t.Fatalf("expected valid chain after sibling fallback, got reason: %s", result.Reason)
+	}
+
+	if len(result.Links) != 2 {
+		t.Fatalf("expected 2 links, got %d: %v", len(result.Links), result.Links)
+	}
+}
+
+func TestExchangeAny_AllServersFail(t *testing.T) {
+	servers := []string{"192.0.2.1:53", "192.0.2.2:53"}
+
+	f := &fakeExchanger{
+		responses: map[string]*dns.Msg{},
+		err: map[string]error{
+			f2key(servers[0], "example.com.", dns.TypeNS): errors.New("i/o timeout"),
+			f2key(servers[1], "example.com.", dns.TypeNS): errors.New("connection refused"),
+		},
+	}
+
+	m := new(dns.Msg)
+	m.SetQuestion("example.com.", dns.TypeNS)
+
+	_, _, err := newChainWalker(f).exchangeAny(context.Background(), m, servers)
+	if err == nil {
+		t.Fatal("expected error when every server fails")
+	}
+
+	if !strings.Contains(err.Error(), "2 servers") || !strings.Contains(err.Error(), "connection refused") {
+		t.Errorf("expected error to name server count and last error, got %v", err)
+	}
+}
+
+func TestExchangeAny_StopsWhenContextDone(t *testing.T) {
+	f := &fakeExchanger{responses: map[string]*dns.Msg{}, err: map[string]error{}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	m := new(dns.Msg)
+	m.SetQuestion("example.com.", dns.TypeNS)
+
+	_, _, err := newChainWalker(f).exchangeAny(ctx, m, []string{"192.0.2.1:53"})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestFindAuthNS_IPv6GlueComesAfterIPv4(t *testing.T) {
+	resolver := "192.0.2.100:53"
+
+	resp := nsMsg("example.com.", "ns1.example.com.", "192.0.2.50")
+	resp.Answer = append(resp.Answer, &dns.NS{
+		Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 86400},
+		Ns:  "ns2.example.com.",
+	})
+	resp.Extra = append(resp.Extra,
+		&dns.AAAA{
+			Hdr:  dns.RR_Header{Name: "ns1.example.com.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 86400},
+			AAAA: net.ParseIP("2001:db8::50"),
+		},
+		&dns.A{
+			Hdr: dns.RR_Header{Name: "ns2.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 86400},
+			A:   net.ParseIP("192.0.2.51"),
+		},
+	)
+
+	f := &fakeExchanger{
+		responses: map[string]*dns.Msg{
+			f2key(resolver, "example.com.", dns.TypeNS): resp,
+		},
+		err: map[string]error{},
+	}
+
+	got, err := newChainWalker(f).findAuthNS(context.Background(), "example.com.", []string{resolver})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []string{"192.0.2.50:53", "192.0.2.51:53", "[2001:db8::50]:53"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestFindAuthNS_ResolvesNameserversWithoutGlue(t *testing.T) {
+	resolver := "192.0.2.100:53"
+
+	f := &fakeExchanger{
+		responses: map[string]*dns.Msg{
+			f2key(resolver, "example.com.", dns.TypeNS): nsMsg("example.com.", "ns.example.net.", ""),
+		},
+		err: map[string]error{},
+	}
+
+	w := newChainWalker(f)
+	w.lookupHost = func(_ context.Context, host string) ([]string, error) {
+		if host != "ns.example.net." {
+			t.Errorf("unexpected lookup for %s", host)
+		}
+
+		return []string{"2001:db8::60", "192.0.2.60"}, nil
+	}
+
+	got, err := w.findAuthNS(context.Background(), "example.com.", []string{resolver})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []string{"192.0.2.60:53", "[2001:db8::60]:53"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestFindAuthNS_SlowLookupKeepsGlueAddresses(t *testing.T) {
+	resolver := "192.0.2.100:53"
+
+	resp := nsMsg("example.com.", "ns1.example.com.", "192.0.2.50")
+	resp.Answer = append(resp.Answer, &dns.NS{
+		Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 86400},
+		Ns:  "ns.example.net.",
+	})
+
+	f := &fakeExchanger{
+		responses: map[string]*dns.Msg{
+			f2key(resolver, "example.com.", dns.TypeNS): resp,
+		},
+		err: map[string]error{},
+	}
+
+	w := newChainWalker(f)
+	w.lookupTimeout = 50 * time.Millisecond
+	w.lookupHost = func(ctx context.Context, _ string) ([]string, error) {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	start := time.Now()
+
+	got, err := w.findAuthNS(context.Background(), "example.com.", []string{resolver})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("lookup was not bounded, took %s", elapsed)
+	}
+
+	if len(got) != 1 || got[0] != "192.0.2.50:53" {
+		t.Errorf("got %v, want [192.0.2.50:53]", got)
+	}
+}
+
+func TestExchangeAny_TriesFailedServersLast(t *testing.T) {
+	down := "192.0.2.1:53"
+	up := "192.0.2.2:53"
+
+	f := &fakeExchanger{
+		responses: map[string]*dns.Msg{},
+		err: map[string]error{
+			f2key(down, "example.com.", dns.TypeNS): errors.New("i/o timeout"),
+			f2key(down, "example.com.", dns.TypeDS): errors.New("i/o timeout"),
+		},
+	}
+
+	w := newChainWalker(f)
+
+	if _, err := w.findAuthNS(context.Background(), "example.com.", []string{down, up}); err == nil {
+		t.Fatal("expected no NS records error from the empty fake reply")
+	}
+
+	f.calls = nil
+
+	_, answeredBy, err := w.queryDS(context.Background(), "example.com.", []string{down, up})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if answeredBy != up {
+		t.Errorf("expected answer from %s, got %s", up, answeredBy)
+	}
+
+	if len(f.calls) != 1 {
+		t.Errorf("expected only the working server to be asked, got calls %v", f.calls)
 	}
 }
 
@@ -482,9 +783,13 @@ func TestQueryDS_ReturnsRecords(t *testing.T) {
 
 	ctx := context.Background()
 
-	records, err := queryDS(ctx, "example.com.", ns, f)
+	records, answeredBy, err := newChainWalker(f).queryDS(ctx, "example.com.", []string{ns})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if answeredBy != ns {
+		t.Errorf("expected answer from %s, got %s", ns, answeredBy)
 	}
 
 	if len(records) != 1 {
@@ -512,7 +817,7 @@ func TestQueryDS_EmptyAnswer(t *testing.T) {
 
 	ctx := context.Background()
 
-	records, err := queryDS(ctx, "example.com.", ns, f)
+	records, _, err := newChainWalker(f).queryDS(ctx, "example.com.", []string{ns})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -534,7 +839,7 @@ func TestQueryDS_ExchangeError(t *testing.T) {
 
 	ctx := context.Background()
 
-	_, err := queryDS(ctx, "example.com.", ns, f)
+	_, _, err := newChainWalker(f).queryDS(ctx, "example.com.", []string{ns})
 	if err == nil {
 		t.Fatal("expected error on exchange failure")
 	}

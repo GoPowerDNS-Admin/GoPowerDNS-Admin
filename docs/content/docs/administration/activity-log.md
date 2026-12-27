@@ -38,7 +38,7 @@ The paginated list supports filtering by:
 - **Action type** — e.g. show only `record_changed` events
 - **Zone** — filter by zone name, with suggestions from zones seen in the log
 - **User** — filter by username
-- **Date range** — from and to dates
+- **Date range** — from and to dates, including the entire final day
 
 Long diffs are cut off with a fade-out. Click the eye button on a row to open the entry and see the full diff.
 

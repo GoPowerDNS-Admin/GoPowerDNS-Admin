@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/rs/zerolog/log"
@@ -306,8 +307,14 @@ func buildActivityQuery(db *gorm.DB, filters *activityFilters) *gorm.DB {
 	}
 
 	if filters.To != "" {
-		// Include the full day by adding a day to the "to" date
-		tx = tx.Where("created_at < DATE_ADD(?, INTERVAL 1 DAY)", filters.To)
+		to, err := time.Parse(time.DateOnly, filters.To)
+		if err != nil {
+			// A malformed upper bound must not widen the result set.
+			return tx.Where("1 = 0")
+		}
+
+		// Use the start of the following day so fractional seconds are included.
+		tx = tx.Where("created_at < ?", to.AddDate(0, 0, 1).Format(time.DateOnly))
 	}
 
 	return tx

@@ -99,7 +99,8 @@ func (s *Service) List(c fiber.Ctx) error {
 	if search != "" {
 		like := "%" + search + "%"
 		tx = tx.Where(
-			"username ILIKE ? OR email ILIKE ? OR external_id ILIKE ? OR display_name ILIKE ?",
+			"LOWER(username) LIKE LOWER(?) OR LOWER(email) LIKE LOWER(?) OR "+
+				"LOWER(external_id) LIKE LOWER(?) OR LOWER(display_name) LIKE LOWER(?)",
 			like,
 			like,
 			like,

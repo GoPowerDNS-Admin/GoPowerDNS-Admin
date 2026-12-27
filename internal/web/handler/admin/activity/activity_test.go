@@ -2,6 +2,13 @@ package activity
 
 import (
 	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+
+	"github.com/GoPowerDNS-Admin/GoPowerDNS-Admin/internal/db/models"
 )
 
 func TestBuildPageLinks(t *testing.T) {
@@ -195,5 +202,43 @@ func TestBuildPageLinks_NoAdjacentEllipses(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestBuildActivityQueryDateRange(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&models.ActivityLog{}))
+
+	start := time.Date(2024, time.February, 29, 0, 0, 0, 0, time.Local)
+	next := start.AddDate(0, 0, 1)
+	rows := []models.ActivityLog{
+		{Action: "before", CreatedAt: start.Add(-time.Second)},
+		{Action: "start", CreatedAt: start},
+		{Action: "end", CreatedAt: next.Add(-time.Millisecond)},
+		{Action: "after", CreatedAt: next},
+	}
+	require.NoError(t, db.Create(&rows).Error)
+
+	for _, tt := range []struct {
+		name    string
+		filters activityFilters
+		want    []string
+	}{
+		{"invalid to", activityFilters{To: "2024-02-30"}, []string{}},
+		{"to only", activityFilters{To: "2024-02-29"}, []string{"before", "start", "end"}},
+		{"same day", activityFilters{From: "2024-02-29", To: "2024-02-29"}, []string{"start", "end"}},
+		{"from only", activityFilters{From: "2024-02-29"}, []string{"start", "end", "after"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var actions []string
+
+			query := buildActivityQuery(db, &tt.filters)
+			require.NoError(t, query.Order("created_at").Pluck("action", &actions).Error)
+			require.Equal(t, tt.want, actions)
+		})
 	}
 }

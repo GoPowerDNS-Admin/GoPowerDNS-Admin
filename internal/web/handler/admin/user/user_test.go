@@ -357,6 +357,40 @@ func TestList_ReturnsOK(t *testing.T) {
 	g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
 }
 
+func TestList_Search(t *testing.T) {
+	db := newTestDB(t)
+
+	initSessionStore()
+
+	role := createRole(t, db, "viewer")
+	want := createUser(t, db, "Alice", role.ID, func(u *models.User) {
+		u.Email = "contact@office.example"
+		u.ExternalID = "staff-42"
+		u.DisplayName = "DNS Operator"
+	})
+
+	createUser(t, db, "bob", role.ID)
+
+	app, views := newCaptureApp(t, db)
+
+	for _, term := range []string{"LiC", "OFFICE", "STAFF", "oPERator"} {
+		t.Run(term, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+
+			resp := doGet(t, app, Path+"?search="+term)
+
+			defer func() { _ = resp.Body.Close() }()
+
+			g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
+
+			data := views.data()
+
+			g.Expect(data["TotalItems"]).To(gomega.Equal(int64(1)))
+			g.Expect(data["Users"]).To(gomega.ConsistOf(gomega.HaveField("ID", want.ID)))
+		})
+	}
+}
+
 // --- New ---
 
 func TestNew_ReturnsOK(t *testing.T) {

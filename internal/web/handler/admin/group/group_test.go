@@ -121,8 +121,7 @@ func (v *captureViews) data() fiber.Map {
 	return m
 }
 
-// newCaptureApp builds an app whose create/update routes use a capturing Views
-// engine, so tests can inspect the render data map on validation-error rerenders.
+// newCaptureApp records the data passed to the templates.
 func newCaptureApp(t *testing.T, db *gorm.DB) (*fiber.App, *captureViews) {
 	t.Helper()
 
@@ -137,6 +136,7 @@ func newCaptureApp(t *testing.T, db *gorm.DB) (*fiber.App, *captureViews) {
 
 	app.Post(Path, s.Create)
 	app.Post(RouteUpdate, s.Update)
+	app.Get(Path, s.List)
 
 	return app, views
 }
@@ -596,4 +596,36 @@ func TestUpdate_LocalToExternal_ValidationError_StaysEditable(t *testing.T) {
 	grpData, ok := data["Group"].(models.Group)
 	g.Expect(ok).To(gomega.BeTrue())
 	g.Expect(grpData.Source).To(gomega.Equal(models.GroupSourceLDAP))
+}
+
+func TestList_Search(t *testing.T) {
+	g := gomega.NewWithT(t)
+	db := newTestDB(t)
+	want := models.Group{Name: "Operators", ExternalID: "team-42", Source: models.GroupSourceLDAP, Description: "DNS admins"}
+
+	g.Expect(db.Create(&want).Error).NotTo(gomega.HaveOccurred())
+
+	createGroup(t, db, "viewers", models.GroupSourceLDAP)
+
+	app, views := newCaptureApp(t, db)
+
+	for _, term := range []string{"pERa", "TEAM", "dNs"} {
+		t.Run(term, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, Path+"?search="+term, nil)
+			resp, err := app.Test(req)
+
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+
+			defer func() { _ = resp.Body.Close() }()
+
+			g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
+
+			data := views.data()
+
+			g.Expect(data["TotalItems"]).To(gomega.Equal(int64(1)))
+			g.Expect(data["Groups"]).To(gomega.ConsistOf(gomega.HaveField("ID", want.ID)))
+		})
+	}
 }
